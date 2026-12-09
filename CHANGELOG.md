@@ -1,3 +1,8 @@
+## 0.2.1 · 2026-12-09
+
+- The extension's messages come in Squadron's language from the first one, as Squadron gives it, and follow it when you change it.
+- Needs Squadron 0.86.0.
+
 ## 0.2.0 · 2026-12-09
 
 - Several mailers per project, one tab each in the panel: the project's Lando Mailpit or MailHog as Local, then those you add for a staging server or production.

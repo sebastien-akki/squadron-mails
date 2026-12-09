@@ -57,8 +57,6 @@
     speak(render, ready) {
       document.documentElement.lang = ui.lang
       render()
-      // squadron.language only exists from Squadron 0.86; an older one leaves the page on navigator.languages.
-      if (!squadron.language) return ready()
       squadron.language((lang) => {
         ui.lang = lang === 'fr' ? 'fr' : 'en'
         document.documentElement.lang = ui.lang
@@ -69,7 +67,7 @@
     sender() {
       const me = Math.random().toString(36).slice(2)
       let seq = 0
-      const send = (type, extra = {}) => { squadron.send({ ...extra, type, to: `${me}.${++seq}`, lang: ui.lang }); return seq }
+      const send = (type, extra = {}) => { squadron.send({ ...extra, type, to: `${me}.${++seq}` }); return seq }
       const mine = (msg) => String(msg && msg.to).split('.')[0] === me
       const number = (msg) => +String(msg && msg.to).split('.')[1]
       return { send, mine, number }
