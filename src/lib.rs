@@ -9,7 +9,7 @@ use squadron_extension_api::{Agent, Extension, Request, host, squadron_extension
 struct Mails;
 
 fn english() -> bool {
-    host::state_get("lang").as_deref() != Some("fr")
+    host::lang() != "fr"
 }
 
 macro_rules! t {
@@ -171,12 +171,6 @@ fn counts(folder: &str, skip: &str) -> Value {
         out.insert(m.id.clone(), count);
     }
     json!({ "type": "counts", "counts": out })
-}
-
-fn remember_lang(m: &Value) {
-    if let Some(lang) = m["lang"].as_str() {
-        host::state_set("lang", Some(if lang.starts_with("fr") { "fr" } else { "en" }));
-    }
 }
 
 fn main_answer(kind: &str, agent: &Agent, m: &Value) -> Result<Value, String> {
@@ -435,7 +429,6 @@ impl Extension for Mails {
             return;
         }
         let m = &data["message"];
-        remember_lang(m);
         let kind = m["type"].as_str().unwrap_or_default();
         let (panel, reply) = if data["panel"] == "mailers" {
             ("mailers", page_answer(kind, m))

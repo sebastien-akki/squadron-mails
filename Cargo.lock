@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "mails"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mail-parser",
  "serde",
@@ -204,8 +204,8 @@ dependencies = [
 
 [[package]]
 name = "squadron_extension_api"
-version = "1.29.0"
-source = "git+https://github.com/akki-team/squadron-extensions?rev=85239b8a457865b2c226859eefbdc6bb388686ab#85239b8a457865b2c226859eefbdc6bb388686ab"
+version = "1.31.0"
+source = "git+https://github.com/akki-team/squadron?rev=e352b99ebc85e29af7a6dc4ca941cf68131bfc16#e352b99ebc85e29af7a6dc4ca941cf68131bfc16"
 dependencies = [
  "serde",
  "serde_json",

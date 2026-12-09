@@ -1,3 +1,8 @@
+## 0.2.1 · 2026-12-09
+
+- Les messages de l’extension arrivent dans la langue de Squadron dès le premier, telle que Squadron la donne, et la suivent quand vous la changez.
+- Demande Squadron 0.86.0.
+
 ## 0.2.0 · 2026-12-09
 
 - Plusieurs mailers par projet, un onglet chacun dans le panneau : le Mailpit ou le MailHog Lando du projet en Local, puis ceux que vous ajoutez pour une préprod ou la production.
