@@ -10,7 +10,7 @@
 - Tout effacer dit combien de mails partent, ceux de toute la boîte, même pendant une recherche.
 - Quand un mailer ne répond pas, la dernière liste reste grisée et un guide dit quoi vérifier.
 - `mails_list` et `mails_read` prennent un `mailer`.
-- Le panneau suit la langue de Squadron.
+- Le panneau et ses messages suivent la langue de Squadron, même quand vous la changez (à partir de Squadron 0.86).
 - Demande Squadron 0.81.0.
 
 ## 0.1.0 · 2026-11-24

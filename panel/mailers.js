@@ -441,6 +441,4 @@ squadron.on((msg) => {
   render()
 })
 
-ui.speak(render)
-render()
-send('ready')
+ui.speak(render, () => send('ready'))

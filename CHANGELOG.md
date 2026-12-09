@@ -10,7 +10,7 @@
 - Delete all says how many mails go, the whole mailbox's, also during a search.
 - When a mailer does not answer, the last list stays dimmed and a guide says what to check.
 - `mails_list` and `mails_read` take a `mailer`.
-- The panel follows Squadron's language.
+- The panel and its messages follow Squadron's language, also when you change it (from Squadron 0.86).
 - Needs Squadron 0.81.0.
 
 ## 0.1.0 · 2026-11-24

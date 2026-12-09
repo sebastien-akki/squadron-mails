@@ -54,10 +54,17 @@
         return typeof v === 'function' ? v(...args) : v
       }
     },
-    speak(render) {
-      // squadron.language only exists from Squadron 0.86; an older one leaves the page on navigator.languages.
-      if (squadron.language) squadron.language((lang) => { ui.lang = lang === 'fr' ? 'fr' : 'en'; document.documentElement.lang = ui.lang; render() })
+    speak(render, ready) {
       document.documentElement.lang = ui.lang
+      render()
+      // squadron.language only exists from Squadron 0.86; an older one leaves the page on navigator.languages.
+      if (!squadron.language) return ready()
+      squadron.language((lang) => {
+        ui.lang = lang === 'fr' ? 'fr' : 'en'
+        document.documentElement.lang = ui.lang
+        render()
+        ready()
+      })
     },
     sender() {
       const me = Math.random().toString(36).slice(2)
