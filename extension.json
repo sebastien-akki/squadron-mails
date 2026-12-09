@@ -1,15 +1,15 @@
 {
   "id": "mails",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "api": 1,
-  "squadron": ">=0.56.0",
+  "squadron": ">=0.81.0",
   "name": {
     "en": "Mails",
     "fr": "Mails"
   },
   "description": {
-    "en": "The mails your local site sends, caught by the project's Mailpit, in a panel next to your agents. Agents can search and read them to check an order or password-reset email while they test.",
-    "fr": "Les mails que votre site local envoie, attrapés par le Mailpit du projet, dans un panneau à côté de vos agents. Les agents peuvent les chercher et les lire pour vérifier un mail de commande ou de mot de passe pendant leurs tests."
+    "en": "The mails your sites send, caught by Mailpit, MailHog, MailCatcher, smtp4dev or Mailtrap, on this computer, on a staging server or in production, in a panel next to your agents with one tab per mailer. Agents can search and read them to check an order or password-reset email while they test.",
+    "fr": "Les mails que vos sites envoient, attrapés par Mailpit, MailHog, MailCatcher, smtp4dev ou Mailtrap, sur cet ordinateur, sur une préprod ou en production, dans un panneau à côté de vos agents avec un onglet par mailer. Les agents peuvent les chercher et les lire pour vérifier un mail de commande ou de mot de passe pendant leurs tests."
   },
   "logo": "logo.svg",
   "wasm": "target/wasm32-wasip2/release/mails.wasm",
@@ -17,6 +17,9 @@
     "exec": [
       "curl",
       "lando"
+    ],
+    "projects": [
+      "read"
     ]
   },
   "contributes": {
@@ -29,19 +32,38 @@
           "fr": "Mails"
         },
         "hint": {
-          "en": "The mails caught by this project's Mailpit",
-          "fr": "Les mails attrapés par le Mailpit de ce projet"
+          "en": "The mails caught by this project’s mailers",
+          "fr": "Les mails attrapés par les mailers de ce projet"
         },
         "icon": "logo",
         "words": [
           "mailpit",
           "mailhog",
+          "mailcatcher",
+          "smtp4dev",
+          "mailtrap",
           "mail",
           "email",
           "smtp"
         ],
         "action": {
           "panel.open": "main"
+        }
+      },
+      {
+        "slot": "header.pages",
+        "id": "mailers",
+        "label": {
+          "en": "Mails",
+          "fr": "Mails"
+        },
+        "hint": {
+          "en": "The mailers of every project",
+          "fr": "Les mailers de tous les projets"
+        },
+        "icon": "logo",
+        "action": {
+          "panel.open": "mailers"
         }
       }
     ],
@@ -53,31 +75,47 @@
           "fr": "Mails"
         },
         "page": "panel/index.html"
+      },
+      {
+        "id": "mailers",
+        "title": {
+          "en": "Mails",
+          "fr": "Mails"
+        },
+        "page": "panel/mailers.html"
       }
     ],
     "tools": [
       {
         "name": "list",
-        "description": "Lists the newest mails caught by this project's local Mailpit (id, date, from, to, subject), optionally filtered with a Mailpit search such as `to:client@example.test subject:order`.",
+        "description": "Lists the newest mails caught by one of this project's mailers (Mailpit, MailHog, MailCatcher, smtp4dev or Mailtrap; the project's Lando one first): id, date, from, to, subject. Filter with a search such as `to:client@example.test subject:order is:unread`. The answer names the project's other mailers that agents may read.",
         "input": {
           "type": "object",
           "properties": {
             "query": {
               "type": "string",
-              "description": "A Mailpit search, such as `to:client@example.test`, `subject:\"Votre commande\"` or `is:unread`. Leave it out for the newest mails."
+              "description": "A search: `to:`, `from:`, `subject:`, `is:unread` and plain words, such as `to:client@example.test subject:\"Votre commande\"`. Leave it out for the newest mails."
+            },
+            "mailer": {
+              "type": "string",
+              "description": "The mailer's name, such as `Staging`, as this tool's answer names them. Leave it out for the first one, usually `Local`, the project's Lando mailer."
             }
           }
         }
       },
       {
         "name": "read",
-        "description": "Reads one mail caught by this project's Mailpit: headers, text body and the links it holds, to follow a confirmation or reset link while testing.",
+        "description": "Reads one mail caught by one of this project's mailers: headers, text body and the links it holds, to follow a confirmation or reset link while testing.",
         "input": {
           "type": "object",
           "properties": {
             "id": {
               "type": "string",
               "description": "The mail's id, as mails_list gives it."
+            },
+            "mailer": {
+              "type": "string",
+              "description": "The mailer the mail comes from, as given to mails_list. Leave it out for the first one."
             }
           },
           "required": [
@@ -86,19 +124,47 @@
         }
       }
     ],
-    "settings": {
-      "options": [
+    "accounts": {
+      "label": {
+        "en": "Mailer passwords and tokens",
+        "fr": "Mots de passe et jetons des mailers"
+      },
+      "fields": [
         {
-          "id": "url",
+          "id": "host",
           "label": {
-            "en": "Mailpit address",
-            "fr": "Adresse de Mailpit"
+            "en": "Mailer host",
+            "fr": "Hôte du mailer"
+          },
+          "kind": "host",
+          "hint": {
+            "en": "Such as mails.staging.example.test, or mailtrap.io",
+            "fr": "Comme mails.staging.example.test, ou mailtrap.io"
+          }
+        },
+        {
+          "id": "user",
+          "label": {
+            "en": "User",
+            "fr": "Utilisateur"
           },
           "hint": {
-            "en": "Empty: the Mailpit or MailHog service of the project's Lando app, else http://localhost:8025.",
-            "fr": "Vide : le service Mailpit ou MailHog de l’app Lando du projet, sinon http://localhost:8025."
+            "en": "For Mailtrap, your login email",
+            "fr": "Pour Mailtrap, votre e-mail de connexion"
+          }
+        },
+        {
+          "id": "password",
+          "label": {
+            "en": "Password or token",
+            "fr": "Mot de passe ou jeton"
           },
-          "kind": "text"
+          "kind": "secret",
+          "hint": {
+            "en": "For Mailtrap, an API token",
+            "fr": "Pour Mailtrap, un jeton d’API"
+          },
+          "url": "https://mailtrap.io/settings/api-tokens"
         }
       ]
     }

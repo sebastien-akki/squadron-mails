@@ -20,31 +20,24 @@ pub struct Detail {
     pub links: Vec<String>,
 }
 
-fn s(v: &Value) -> String {
-    v.as_str().map(String::from).unwrap_or_default()
-}
-
-fn address(v: &Value) -> String {
-    let (name, addr) = (s(&v["Name"]), s(&v["Address"]));
-    if name.is_empty() { addr } else { format!("{name} <{addr}>") }
-}
-
-fn mail(v: &Value) -> Mail {
-    Mail {
-        id: s(&v["ID"]),
-        from: address(&v["From"]),
-        to: v["To"].as_array().into_iter().flatten().map(address).collect::<Vec<_>>().join(", "),
-        subject: s(&v["Subject"]),
-        created: [s(&v["Created"]), s(&v["Date"])].into_iter().find(|d| !d.is_empty()).unwrap_or_default(),
-        snippet: s(&v["Snippet"]),
-        read: v["Read"] == true,
+impl Detail {
+    pub fn new(mail: Mail, text: String, html: String) -> Self {
+        let links = if html.is_empty() { text_links(&text) } else { links(&html) };
+        Detail { mail, text, html, links }
     }
 }
 
-pub fn list(body: &str) -> Option<(Vec<Mail>, u64)> {
-    let v: Value = serde_json::from_str(body).ok()?;
-    let mails = v["messages"].as_array()?.iter().map(mail).collect();
-    Some((mails, v["messages_count"].as_u64().or_else(|| v["total"].as_u64()).unwrap_or(0)))
+pub fn s(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+pub fn named(name: &str, address: &str) -> String {
+    let name = name.trim().trim_matches('"');
+    if name.is_empty() || name == address { address.to_string() } else { format!("{name} <{address}>") }
 }
 
 pub fn links(html: &str) -> Vec<String> {
@@ -60,18 +53,54 @@ pub fn links(html: &str) -> Vec<String> {
     out
 }
 
-pub fn detail(body: &str) -> Option<Detail> {
-    let v: Value = serde_json::from_str(body).ok()?;
-    let html = s(&v["HTML"]);
-    Some(Detail { mail: mail(&v), text: s(&v["Text"]), links: links(&html), html })
+pub fn text_links(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '"') {
+        let link = word.trim_end_matches(['.', ',', ';', ')', ']']);
+        if (link.starts_with("http://") || link.starts_with("https://")) && !out.iter().any(|l| l == link) {
+            out.push(link.to_string());
+        }
+    }
+    out
 }
 
-// Lando's Mailpit or MailHog service, over plain HTTP so that curl needs no certificate.
-pub fn lando_url(info: &str) -> Option<String> {
+pub fn plain(html: &str) -> String {
+    let mut out = String::new();
+    let mut tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => tag = true,
+            '>' => {
+                tag = false;
+                out.push(' ');
+            }
+            _ if !tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace("&nbsp;", " ").replace("&amp;", "&").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn lando_url(info: &str) -> Option<(String, String)> {
     let v: Value = serde_json::from_str(info.get(info.find('[')?..)?).ok()?;
-    let service = v.as_array()?.iter().find(|s| ["service", "type"].iter().any(|k| s[k].as_str().is_some_and(|x| x.contains("mailpit") || x.contains("mailhog"))))?;
+    let is = |s: &Value, name: &str| ["service", "type"].iter().any(|k| s[k].as_str().is_some_and(|x| x.contains(name)));
+    let service = v.as_array()?.iter().find(|s| is(s, "mailpit") || is(s, "mailhog"))?;
+    let kind = if is(service, "mailhog") { "mailhog" } else { "mailpit" };
     let urls: Vec<String> = service["urls"].as_array()?.iter().filter_map(Value::as_str).map(String::from).collect();
-    urls.iter().find(|u| u.starts_with("http://")).or_else(|| urls.first()).map(|u| u.trim_end_matches('/').to_string())
+    let url = urls.iter().find(|u| u.starts_with("http://")).or_else(|| urls.first())?;
+    Some((url.trim_end_matches('/').to_string(), kind.to_string()))
+}
+
+pub fn sandbox_id(url: &str) -> Option<String> {
+    let url = url.trim();
+    let rest = ["/sandboxes/", "/inboxes/"].iter().find_map(|k| url.find(k).map(|i| &url[i + k.len()..])).unwrap_or(url);
+    let id: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    (!id.is_empty()).then_some(id)
+}
+
+pub fn host_of(url: &str) -> String {
+    let rest = url.trim().split("://").nth(1).unwrap_or_default();
+    rest.split(['/', ':', '?', '#']).next().unwrap_or_default().to_lowercase()
 }
 
 pub fn encode(text: &str) -> String {
@@ -82,30 +111,27 @@ pub fn encode(text: &str) -> String {
 mod tests {
     use super::*;
 
-    const LIST: &str = r#"{"total":1,"messages_count":1,"messages":[{"ID":"5amb","From":{"Name":"Boutique","Address":"shop@exemple.test"},"To":[{"Name":"Client","Address":"client@exemple.test"}],"Subject":"Confirmation de votre commande #1042","Created":"2026-11-24T19:45:49.148Z","Snippet":"Merci pour votre commande #1042.","Read":false}]}"#;
-
     #[test]
-    fn reads_the_list() {
-        let (mails, total) = list(LIST).unwrap();
-        assert_eq!(total, 1);
-        assert_eq!((mails[0].from.as_str(), mails[0].to.as_str()), ("Boutique <shop@exemple.test>", "Client <client@exemple.test>"));
-        assert!(list("404 page not found").is_none());
-    }
-
-    #[test]
-    fn reads_a_message_and_its_links() {
-        let body = r#"{"ID":"5amb","From":{"Name":"","Address":"shop@exemple.test"},"To":[],"Subject":"S","Date":"2026-11-24T19:45:49Z","Text":"Merci","HTML":"<a href=\"https://shop.test/orders/1?a=1&amp;b=2\">Voir</a> <a href='https://shop.test/x'>x</a> <a href=\"mailto:a@b\">m</a> <a href=\"https://shop.test/x\">again</a>"}"#;
-        let d = detail(body).unwrap();
-        assert_eq!(d.mail.from, "shop@exemple.test");
-        assert_eq!(d.links, ["https://shop.test/orders/1?a=1&b=2", "https://shop.test/x"]);
-    }
-
-    #[test]
-    fn finds_mailpit_in_lando_info() {
+    fn finds_the_mailer_in_lando_info() {
         let info = r#"Some warning
-[{"service":"appserver_nginx","type":"symfony-nginx","urls":["http://maximo.lndo.site:8000/"]},{"service":"mailpit","type":"compose","urls":["https://mailpit-maximo.lndo.site/","http://mailpit-maximo.lndo.site:8000/"]}]"#;
-        assert_eq!(lando_url(info).as_deref(), Some("http://mailpit-maximo.lndo.site:8000"));
+[{"service":"appserver_nginx","type":"symfony-nginx","urls":["http://maison-bleo.lndo.site:8000/"]},{"service":"mailpit","type":"compose","urls":["https://mailpit-maison-bleo.lndo.site/","http://mailpit-maison-bleo.lndo.site:8000/"]}]"#;
+        assert_eq!(lando_url(info), Some(("http://mailpit-maison-bleo.lndo.site:8000".into(), "mailpit".into())));
+        let hog = r#"[{"service":"mail","type":"mailhog","urls":["http://mail.maison-bleo.lndo.site/"]}]"#;
+        assert_eq!(lando_url(hog), Some(("http://mail.maison-bleo.lndo.site".into(), "mailhog".into())));
         assert_eq!(lando_url(r#"[{"service":"appserver","type":"php","urls":[]}]"#), None);
+    }
+
+    #[test]
+    fn reads_links_addresses_and_ids() {
+        assert_eq!(links(r#"<a href="https://shop.test/o/1?a=1&amp;b=2">x</a> <a href='https://shop.test/x'>x</a> <a href="mailto:a@b">m</a> <a href="https://shop.test/x">y</a>"#), ["https://shop.test/o/1?a=1&b=2", "https://shop.test/x"]);
+        assert_eq!(text_links("Voir https://shop.test/a. Ou <https://shop.test/b>, puis https://shop.test/a"), ["https://shop.test/a", "https://shop.test/b"]);
+        assert_eq!(named("\"Maison Bléo\"", "no-reply@maison-bleo.test"), "Maison Bléo <no-reply@maison-bleo.test>");
+        assert_eq!(named("", "a@b.test"), "a@b.test");
+        assert_eq!(sandbox_id("https://mailtrap.io/sandboxes/2564102/settings").as_deref(), Some("2564102"));
+        assert_eq!(sandbox_id("https://mailtrap.io/inboxes/42/messages").as_deref(), Some("42"));
+        assert_eq!(sandbox_id("https://mailtrap.io/"), None);
+        assert_eq!(host_of("https://Mails.Staging.test:8443/x"), "mails.staging.test");
+        assert_eq!(plain("<p>Bonjour&nbsp;<b>Claire</b></p>"), "Bonjour Claire");
         assert_eq!(encode("subject:commande #1"), "subject%3Acommande%20%231");
     }
 }
