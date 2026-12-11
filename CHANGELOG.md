@@ -1,3 +1,7 @@
+## 0.2.2 · 2026-12-11
+
+- Built with the extension library Squadron publishes, with nothing changed in what you see.
+
 ## 0.2.1 · 2026-12-09
 
 - The extension's messages come in Squadron's language from the first one, as Squadron gives it, and follow it when you change it.
