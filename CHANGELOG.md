@@ -1,3 +1,12 @@
+## 0.3.0 · 2026-12-28
+
+- An open mail lists its attachments with their type and size. Download saves one and shows it in its folder; Open shows for PDFs, images, CSV and office documents.
+- A paperclip marks the mails that have attachments, with Mailpit, MailHog and smtp4dev.
+- `mails_read` lists the attachments, and the new `mails_attachment` saves one and gives agents its path. A mailer closed to agents keeps its attachments closed too.
+- Works with Mailpit, MailHog, MailCatcher, smtp4dev and Mailtrap, with or without a password. The README gives each reader's limits.
+- Saved copies are emptied after 7 days, sooner when they pass 500 MB or 200 files.
+- A mail deleted from its reader is reported as gone, no longer as a wrong address or an empty mail.
+
 ## 0.2.2 · 2026-12-11
 
 - Built with the extension library Squadron publishes, with nothing changed in what you see.

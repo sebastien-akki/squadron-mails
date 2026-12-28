@@ -1,3 +1,12 @@
+## 0.3.0 · 2026-12-28
+
+- Un mail ouvert liste ses pièces jointes avec leur type et leur taille. Télécharger en enregistre une et l’affiche dans son dossier ; Ouvrir apparaît pour les PDF, les images, les CSV et les documents bureautiques.
+- Un trombone signale les mails qui ont des pièces jointes, avec Mailpit, MailHog et smtp4dev.
+- `mails_read` liste les pièces jointes, et le nouvel outil `mails_attachment` en enregistre une et donne son chemin aux agents. Un mailer fermé aux agents garde aussi ses pièces jointes fermées.
+- Fonctionne avec Mailpit, MailHog, MailCatcher, smtp4dev et Mailtrap, avec ou sans mot de passe. Le README donne les limites de chaque lecteur.
+- Les copies enregistrées sont vidées après 7 jours, plus tôt quand elles dépassent 500 Mo ou 200 fichiers.
+- Un mail supprimé de son lecteur est signalé comme disparu, et non plus comme une mauvaise adresse ou un mail vide.
+
 ## 0.2.2 · 2026-12-11
 
 - Construite avec la bibliothèque d’extensions que publie Squadron, sans rien changer à ce que vous voyez.
