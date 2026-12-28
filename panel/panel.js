@@ -59,6 +59,13 @@ const t = ui.texts({
     newer: 'Newer mail (↑)',
     older: 'Older mail (↓)',
     links: 'Links',
+    files: 'Attachments',
+    hasFiles: 'Has attachments',
+    download: 'Download',
+    openFile: (name) => `Open ${name}`,
+    downloadFile: (name) => `Save ${name} and show it in its folder`,
+    saved: 'saved',
+    size: (n, unit, about) => `${about ? 'about ' : ''}${n}\u00a0${unit}B`,
     mail: 'Mail',
     part: 'Part',
     text: 'Text (T)',
@@ -152,6 +159,13 @@ const t = ui.texts({
     newer: 'Mail plus récent (↑)',
     older: 'Mail plus ancien (↓)',
     links: 'Liens',
+    files: 'Pièces jointes',
+    hasFiles: 'Avec pièces jointes',
+    download: 'Télécharger',
+    openFile: (name) => `Ouvrir ${name}`,
+    downloadFile: (name) => `Enregistrer ${name} et l’afficher dans son dossier`,
+    saved: 'enregistrée',
+    size: (n, unit, about) => `${about ? 'environ ' : ''}${n}\u00a0${unit}o`,
     mail: 'Mail',
     part: 'Partie',
     text: 'Texte (T)',
@@ -196,7 +210,7 @@ const state = {
   list: null, total: 0, all: 0, unread: 0, url: '', error: '', loading: true,
   query: '', sent: '',
   focus: null, pinned: false, detail: null, part: 'text', openError: '',
-  shut: new Set(), opened: new Set(),
+  shut: new Set(), opened: new Set(), files: new Map(),
   watch: false, ticks: 0, seen: null, fresh: new Set(),
   menu: false, asking: false,
 }
@@ -220,11 +234,15 @@ const dayLabel = (iso) => {
   if (days === 1) return t('yesterday')
   return new Date(iso).toLocaleDateString(t('locale'), { weekday: 'long', day: 'numeric', month: 'long' })
 }
+const size = (a) => {
+  const [n, unit] = a.size < 1e3 ? [a.size, ''] : a.size < 1e6 ? [a.size / 1e3, 'K'] : [a.size / 1e6, 'M']
+  return t('size', n.toLocaleString(t('locale'), { maximumFractionDigits: unit && n < 100 ? 1 : 0 }), unit, a.about)
+}
 const terms = (q) => q.trim().split(/\s+/).filter(Boolean)
 const has = (term) => terms(state.query).includes(term)
 
 function pick(id) {
-  Object.assign(state, { mailer: id, list: null, url: '', error: '', detail: null, openError: '', focus: null, pinned: false, query: '', sent: '', seen: null, fresh: new Set(), menu: false, asking: false, shut: new Set(), opened: new Set() })
+  Object.assign(state, { mailer: id, list: null, url: '', error: '', detail: null, openError: '', focus: null, pinned: false, query: '', sent: '', seen: null, fresh: new Set(), menu: false, asking: false, shut: new Set(), opened: new Set(), files: new Map() })
   load()
   send('counts', { skip: id })
 }
@@ -242,6 +260,11 @@ function show(id, byUser) {
   render()
   document.querySelector('.row[aria-current="true"]')?.scrollIntoView({ block: 'nearest' })
   document.querySelector('.preview')?.scrollTo(0, 0)
+}
+function take(id, attachment, open) {
+  state.files.set(`${id} ${attachment}`, { busy: open ? 'open' : 'save' })
+  send('attachment', { mailer: state.mailer, id, attachment, open })
+  render()
 }
 function toggle(term) {
   state.query = has(term) ? terms(state.query).filter((x) => x !== term).join(' ') : [...terms(state.query), term].join(' ')
@@ -348,6 +371,7 @@ function row(m) {
   return h('li', {}, h('button', { className: 'row' + (unread ? ' unread' : ''), 'aria-current': String(m.id === state.focus), onclick: () => show(m.id, true) },
     h('span', { className: 'dot', 'aria-label': unread ? t('unreadMark') : null }),
     h('span', { className: 's' }, h('b', {}, m.subject || t('noSubject')), m.snippet && h('span', {}, m.snippet)),
+    h('span', { className: 'clip' }, m.attachments > 0 && h('span', { role: 'img', title: t('hasFiles'), 'aria-label': t('hasFiles') }, icon('clip', 13))),
     h('span', { className: 't' }, addr(m.to.split(',')[0])),
     state.fresh.has(m.id) ? h('span', { className: 'pill' }, t('fresh')) : h('time', { dateTime: m.created }, hm(m.created))))
 }
@@ -369,6 +393,18 @@ function listPane() {
       h('button', { className: 'dh', 'aria-expanded': String(open), onclick: flip }, icon('right', 12), g.label, h('span', { className: 'n' }, String(g.mails.length)), unread ? h('span', { className: 'u' }, t('unread', unread)) : null),
       open && h('ul', { className: 'rows' }, g.mails.map(row)))
   }))
+}
+
+function fileRow(id, a, i) {
+  const at = state.files.get(`${id} ${i + 1}`) || {}
+  const button = (act, name, label, title) => h('button', { className: 'small' + (at.busy === act ? ' spin' : ''), title, 'aria-label': title, disabled: !!at.busy, onclick: () => take(id, i + 1, act === 'open') }, icon(at.busy === act ? 'refresh' : name, 13), label)
+  return h('li', {},
+    h('span', { className: 'name', title: a.name }, a.name),
+    h('span', { className: 'meta' }, [a.kind, size(a), at.saved && t('saved')].filter(Boolean).join(' · ')),
+    h('span', { className: 'do' },
+      a.opens && button('open', 'out', t('open'), t('openFile', a.name)),
+      button('save', 'save', t('download'), t('downloadFile', a.name))),
+    at.error && h('p', { className: 'openerr', role: 'alert' }, icon('alert'), at.error))
 }
 
 function preview() {
@@ -401,6 +437,7 @@ function preview() {
     h('p', { className: 'who' }, addr(m.from), h('span', {}, ' → '), m.to),
     h('h3', {}, t('links'), d && h('span', { className: 'n' }, String(d.links.length))),
     links,
+    d && d.attachments.length > 0 && [h('h3', {}, t('files'), h('span', { className: 'n' }, String(d.attachments.length))), h('ul', { className: 'files' }, d.attachments.map((a, k) => fileRow(m.id, a, k)))],
     h('div', { className: 'part' }, h('h3', {}, t('mail')),
       d && d.html && h('div', { className: 'seg', role: 'group', 'aria-label': t('part') },
         h('button', { 'aria-pressed': String(state.part !== 'html'), title: t('text'), onclick: () => { state.part = 'text'; render() } }, t('textLabel')),
@@ -506,6 +543,10 @@ squadron.on((msg) => {
     return
   }
   if (msg.mailer !== state.mailer) return
+  if (msg.type === 'attachment') {
+    state.files.set(`${msg.id} ${msg.attachment}`, { error: msg.error, saved: !msg.error })
+    return render()
+  }
   if (msg.type !== 'detail' && !msg.open && number(msg) < listSeq) return
   const m = cur()
   if (msg.type === 'list') {

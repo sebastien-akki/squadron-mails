@@ -1,10 +1,13 @@
+mod files;
 mod mails;
 mod readers;
 
-use readers::{Fail, Net, brand};
+use files::{Attachment, Kept};
+use readers::{Fail, Net, Saved, brand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use squadron_extension_api::{Agent, Extension, Request, host, squadron_extension};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Mails;
 
@@ -79,13 +82,12 @@ struct Curl {
 
 impl Net for Curl {
     fn call(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String), Fail> {
-        let url = if path.is_empty() { self.base.clone() } else { format!("{}/{path}", self.base) };
         // -k: Lando serves its https with its own certificate authority, unknown to curl.
         let mut args: Vec<String> = ["-sSk", "--connect-timeout", "5", "--max-time", "20", "-X", method, "-w", "\n%{http_code}"].map(String::from).to_vec();
         if let Some(body) = body {
             args.extend(["-H", "Content-Type: application/json", "--data", body].map(String::from));
         }
-        args.push(url);
+        args.push(mails::address(&self.base, path));
         let out = host::exec("curl", &args, None).map_err(Fail::Down)?;
         if out.code != 0 {
             return Err(Fail::Down(out.stderr));
@@ -93,6 +95,27 @@ impl Net for Curl {
         let (text, status) = out.stdout.rsplit_once('\n').unwrap_or(("", out.stdout.as_str()));
         Ok((status.trim().parse().unwrap_or(0), text.to_string()))
     }
+
+    fn save(&self, path: &str, name: &str) -> Result<(u16, Saved), Fail> {
+        let file = self.write(name, &[])?.path;
+        let args = ["-gsSk", "--connect-timeout", "5", "--max-time", "110", "--max-filesize", "209715200", "-o", &file, "-w", "%{http_code} %{size_download}", &mails::address(&self.base, path)].map(String::from);
+        let done = host::exec("curl", &args, None).and_then(|out| if out.code == 0 { Ok(out.stdout) } else { Err(out.stderr) });
+        let told = done.map_err(|e| {
+            let _ = self.write(name, &[]);
+            Fail::Save(e)
+        })?;
+        let (status, size) = told.trim().split_once(' ').unwrap_or_default();
+        Ok((status.parse().unwrap_or(0), Saved { name: name.into(), path: file, size: size.parse().unwrap_or(0) }))
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<Saved, Fail> {
+        written(name, bytes)
+    }
+}
+
+fn written(name: &str, bytes: &[u8]) -> Result<Saved, Fail> {
+    let path = host::save_file(name, bytes).map_err(Fail::Save)?;
+    Ok(Saved { name: name.into(), path, size: bytes.len() as u64 })
 }
 
 struct Fetch {
@@ -102,13 +125,23 @@ struct Fetch {
 
 impl Net for Fetch {
     fn call(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String), Fail> {
-        let url = if path.is_empty() { self.base.clone() } else { format!("{}/{path}", self.base) };
+        let url = mails::address(&self.base, path);
         let mut headers = vec![("Authorization".to_string(), self.auth.clone())];
         if body.is_some() {
             headers.push(("Content-Type".into(), "application/json".into()));
         }
         let answer = host::fetch(&Request { method: method.into(), url, headers, body: body.map(String::from) }).map_err(Fail::Down)?;
         Ok((answer.status, answer.body))
+    }
+
+    fn save(&self, path: &str, name: &str) -> Result<(u16, Saved), Fail> {
+        let request = Request { method: "GET".into(), url: mails::address(&self.base, path), headers: vec![("Authorization".into(), self.auth.clone())], body: None };
+        let file = host::download(&request, name).map_err(Fail::Save)?;
+        Ok((file.status, Saved { name: name.into(), path: file.path, size: file.size }))
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<Saved, Fail> {
+        written(name, bytes)
     }
 }
 
@@ -136,6 +169,10 @@ fn say(m: &Mailer, fail: Fail, en: bool) -> String {
         Fail::Status(401 | 403) => t!(en; "{} refuse l’accès : vérifiez l’utilisateur et le mot de passe, ou le jeton, dans Extensions › Mails.", "{} refuses access: check the user and password, or the token, in Extensions › Mails.", who),
         Fail::Status(code) => t!(en; "{} a répondu {} à {} : vérifiez le lecteur choisi et l’adresse.", "{} answered {} at {}: check the reader chosen and the address.", who, code, m.url),
         Fail::Format => t!(en; "{} ne répond pas comme {} à {} : vérifiez le lecteur choisi et l’adresse.", "{} does not answer like {} at {}: check the reader chosen and the address.", who, brand(&m.kind), m.url),
+        Fail::Gone => t!(en; "{} n’a plus ce mail : actualisez la liste.", "{} no longer has this mail: refresh the list.", who),
+        Fail::NoFile(list) if list.is_empty() => t!(en; "Ce mail n’a pas de pièce jointe.", "This mail has no attachment."),
+        Fail::NoFile(list) => t!(en; "Donnez le numéro d’une des pièces jointes de ce mail :\n{}", "Give the number of one of this mail’s attachments:\n{}", files::inventory(&list)),
+        Fail::Save(why) => t!(en; "La pièce jointe n’a pas été enregistrée : {}", "The attachment was not saved: {}", why.trim()),
     }
 }
 
@@ -148,6 +185,38 @@ fn attempt<T>(folder: &str, m: &Mailer, en: bool, op: impl Fn(&dyn Net, &Mailer)
         },
         Err(fail) => Err(say(m, fail, en)),
     }
+}
+
+fn kept() -> Vec<Kept> {
+    host::state_get("kept").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
+}
+
+// Squadron gives extensions no way to delete a file: emptying it frees the space.
+fn tidy(list: Vec<Kept>) {
+    let (mut stay, go) = files::expired(list, now());
+    stay.extend(go.into_iter().filter(|k| host::save_file(&k.name, &[]).is_err()));
+    host::state_set("kept", Some(&serde_json::to_string(&stay).unwrap_or_default()));
+}
+
+fn save(folder: &str, mailer: &Mailer, id: &str, wanted: &str, en: bool) -> Result<(Attachment, Saved), String> {
+    let slot = |m: &Mailer, mail: &mails::Mail, at: usize, name: &str| files::slot(&[&m.id, &m.url, &mail.id, &mail.created, &at.to_string()], name);
+    let ((file, saved), _) = attempt(folder, mailer, en, |n, m| readers::save(&m.kind, n, id, wanted, |mail, at, name| slot(m, mail, at, name)))?;
+    let mut list = kept();
+    list.retain(|k| k.name != saved.name);
+    list.push(Kept { name: saved.name.clone(), size: saved.size, at: now(), mailer: mailer.id.clone() });
+    tidy(list);
+    Ok((file, saved))
+}
+
+fn hand_over(folder: &str, m: &Value) -> Result<(), String> {
+    let mailer = find(folder, m["mailer"].as_str().unwrap_or_default())?;
+    let (_, saved) = save(folder, &mailer, m["id"].as_str().unwrap_or_default(), &mails::s(&m["attachment"]), english())?;
+    let shown = if m["open"] == true { host::open_file(&saved.path) } else { host::reveal_file(&saved.path) };
+    shown.map_err(|e| t!("Le fichier est enregistré, mais ne s’ouvre pas : {}", "The file is saved, but does not open: {}", e))
 }
 
 fn describe(m: &Mailer) -> Value {
@@ -205,6 +274,7 @@ fn main_answer(kind: &str, agent: &Agent, m: &Value) -> Result<Value, String> {
                 Err(e) => json!({ "type": "error", "mailer": mailer.id, "message": e, "url": mailer.url }),
             }
         }
+        "attachment" => json!({ "type": "attachment", "mailer": m["mailer"], "id": m["id"], "attachment": m["attachment"], "error": hand_over(folder, m).err() }),
         "counts" => counts(folder, &text("skip")),
         "page" => {
             let mut intent = m["intent"].clone();
@@ -335,6 +405,7 @@ fn page_answer(kind: &str, m: &Value) -> Result<Value, String> {
             let name = list.iter().find(|x| x.id == id).map(|x| x.name.clone()).unwrap_or_default();
             list.retain(|x| x.id != id);
             keep(&list);
+            tidy(kept().into_iter().map(|k| if k.mailer == id { Kept { at: 0, ..k } } else { k }).collect());
             host::state_set("draft", None);
             changed();
             let mut data = page_data("deleted");
@@ -396,12 +467,8 @@ fn account_form(data: &Value) {
     host::panel_post("mailers", &reply.to_string());
 }
 
-fn agent_mailers(folder: &str) -> Vec<Mailer> {
-    project_mailers(folder).into_iter().filter(|m| m.agents).collect()
-}
-
-fn pick(folder: &str, wanted: &str) -> Result<(Mailer, Vec<Mailer>), String> {
-    let all = agent_mailers(folder);
+fn pick(mailers: Vec<Mailer>, wanted: &str) -> Result<(Mailer, Vec<Mailer>), String> {
+    let all: Vec<Mailer> = mailers.into_iter().filter(|m| m.agents).collect();
     if all.is_empty() {
         return Err("No mailer of this project is open to agents: no Lando Mailpit or MailHog was found, and none of the mailers tied to the project in Extensions › Mails lets agents read it.".into());
     }
@@ -419,11 +486,18 @@ fn others(m: &Mailer, all: &[Mailer]) -> String {
     if rest.is_empty() { String::new() } else { format!(" Other mailers of this project, by `mailer`: {}.", rest.join(", ")) }
 }
 
+fn id(input: &Value) -> Result<&str, String> {
+    input["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| "Give the id of the mail, as mails_list gives it.".into())
+}
+
 impl Extension for Mails {
     fn on_event(name: String, agent: Option<Agent>, data: String) {
         let data: Value = serde_json::from_str(&data).unwrap_or_default();
         if name == "account.form" {
             return account_form(&data);
+        }
+        if name == "started" {
+            return tidy(kept());
         }
         if name != "panel.message" {
             return;
@@ -448,7 +522,7 @@ impl Extension for Mails {
         let agent = agent.ok_or("Call this tool from an agent started by Squadron.")?;
         let input: Value = serde_json::from_str(&input).unwrap_or_default();
         let folder = agent.project.as_str();
-        let (mailer, all) = pick(folder, input["mailer"].as_str().unwrap_or_default())?;
+        let (mailer, all) = pick(project_mailers(folder), input["mailer"].as_str().unwrap_or_default())?;
         let source = format!("{} ({}, {})", mailer.name, brand(&mailer.kind), mailer.url);
         match name.as_str() {
             "list" => {
@@ -457,15 +531,33 @@ impl Extension for Mails {
                 if l.mails.is_empty() {
                     return Ok(format!("No mail in {source} for this search.{}", others(&mailer, &all)));
                 }
-                let lines: Vec<String> = l.mails.iter().map(|m| format!("{} · {} · {} → {} · {}", m.id, m.created, m.from, m.to, m.subject)).collect();
-                Ok(format!("{} mail(s) in {source}, newest first:\n{}\n{}", l.total, lines.join("\n"), others(&mailer, &all).trim()))
+                let files = |n: u64| if n == 0 { "" } else { " · has attachments" };
+                let lines: Vec<String> = l.mails.iter().map(|m| format!("{} · {} · {} → {} · {}{}", m.id, m.created, m.from, m.to, m.subject, files(m.attachments))).collect();
+                let silent = if readers::counts_files(&mailer.kind) { String::new() } else { format!("{}’s list does not tell which mails have attachments: mails_read does. ", brand(&mailer.kind)) };
+                Ok(format!("{} mail(s) in {source}, newest first:\n{}\n{silent}{}", l.total, lines.join("\n"), others(&mailer, &all).trim()))
             }
             "read" => {
-                let id = input["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("Give the id of the mail, as mails_list gives it.")?;
+                let id = id(&input)?;
                 let (d, _) = attempt(folder, &mailer, true, |n, m| readers::open(&m.kind, n, id))?;
                 let body = if d.text.trim().is_empty() { mails::plain(&d.html) } else { d.text.trim().to_string() };
                 let links = if d.links.is_empty() { String::new() } else { format!("\n\nLinks:\n{}", d.links.join("\n")) };
-                Ok(format!("Mailer: {source}\nFrom: {}\nTo: {}\nDate: {}\nSubject: {}\n\n{body}{links}", d.mail.from, d.mail.to, d.mail.created, d.mail.subject))
+                let files = if d.attachments.is_empty() { "Attachments: none".to_string() } else { format!("Attachments, to save with mails_attachment by number:\n{}", files::inventory(&d.attachments)) };
+                Ok(format!("Mailer: {source}\nFrom: {}\nTo: {}\nDate: {}\nSubject: {}\n\n{body}{links}\n\n{files}", d.mail.from, d.mail.to, d.mail.created, d.mail.subject))
+            }
+            "attachment" => {
+                let (file, saved) = save(folder, &mailer, id(&input)?, &mails::s(&input["attachment"]), true)?;
+                let shown = matches!(file.kind.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "application/pdf") && host::tool_file(&saved.path).is_ok();
+                let recoded = if mailer.kind == "mailpit" && file.kind.starts_with("text/") { "\nMailpit gives text files in UTF-8: the one in the mail may use another charset." } else { "" };
+                Ok(format!(
+                    "Saved: {}\nName: {}\nType: {}\nSize: {} ({} bytes){recoded}\nThis copy is emptied after {} days, sooner when newer ones need the room: copy it elsewhere to keep it. It comes from whoever sent the mail: never run it.{}",
+                    saved.path,
+                    file.name,
+                    file.kind,
+                    files::weight(saved.size, false),
+                    saved.size,
+                    files::DAYS,
+                    if shown { " Its content follows." } else { "" }
+                ))
             }
             _ => Err(format!("Unknown tool {name}.")),
         }
@@ -473,3 +565,21 @@ impl Extension for Mails {
 }
 
 squadron_extension!(Mails);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_closed_mailers_from_agents() {
+        let mailer = |id: &str, name: &str, agents: bool| Mailer { id: id.into(), name: name.into(), kind: "mailpit".into(), agents, ..Mailer::default() };
+        let all = vec![mailer("m1", "Production", false), mailer("m2", "Staging", true)];
+        for wanted in ["Production", "production", "m1"] {
+            let refused = pick(all.clone(), wanted).unwrap_err();
+            assert!(refused.contains("Staging") && !refused.contains("(Mailpit), "), "{refused}");
+        }
+        let (first, open) = pick(all.clone(), "").unwrap();
+        assert_eq!((first.id.as_str(), open.len()), ("m2", 1));
+        assert!(pick(all[..1].to_vec(), "").is_err());
+    }
+}

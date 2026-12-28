@@ -1,5 +1,7 @@
+use crate::files::{Attachment, Source, choose};
 use crate::mails::{Detail, Mail, encode, named, plain, s};
-use mail_parser::{Address, Message, MessageParser, PartType};
+use mail_parser::decoders::{base64::base64_decode, quoted_printable::quoted_printable_decode};
+use mail_parser::{Address, Encoding, Message, MessageParser, MessagePart, MimeHeaders, PartType};
 use serde_json::Value;
 
 #[derive(Debug, PartialEq)]
@@ -7,10 +9,22 @@ pub enum Fail {
     Down(String),
     Status(u16),
     Format,
+    Gone,
+    NoFile(Vec<Attachment>),
+    Save(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Saved {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
 }
 
 pub trait Net {
     fn call(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String), Fail>;
+    fn save(&self, path: &str, name: &str) -> Result<(u16, Saved), Fail>;
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<Saved, Fail>;
 }
 
 #[derive(Debug, Default)]
@@ -26,6 +40,10 @@ const LIMIT: usize = 50;
 
 pub fn read_state(kind: &str) -> bool {
     matches!(kind, "mailpit" | "smtp4dev" | "mailtrap")
+}
+
+pub fn counts_files(kind: &str) -> bool {
+    matches!(kind, "mailpit" | "mailhog" | "smtp4dev")
 }
 
 pub fn brand(kind: &str) -> &'static str {
@@ -52,37 +70,66 @@ pub fn open(kind: &str, net: &dyn Net, id: &str) -> Result<Detail, Fail> {
     let id = encode(id);
     match kind {
         "mailhog" => {
-            let (mail, text, html) = hog_mail(&json(&get(net, &format!("api/v1/messages/{id}"))?)?);
-            Ok(Detail::new(mail, text, html))
+            let v = one(net, &format!("api/v1/messages/{id}"))?;
+            let (mail, text, html) = hog_mail(&v);
+            let files = hog_files(&v, &html);
+            Ok(Detail::new(mail, text, html, files))
         }
         "mailcatcher" => {
-            let v = json(&get(net, &format!("messages/{id}.json"))?)?;
+            let v = one(net, &format!("messages/{id}.json"))?;
             let has = |f: &str| v["formats"].as_array().is_some_and(|a| a.iter().any(|x| x == f));
             let text = if has("plain") { get(net, &format!("messages/{id}.plain"))? } else { String::new() };
             let html = if has("html") { get(net, &format!("messages/{id}.html"))? } else { String::new() };
-            Ok(Detail::new(catcher_mail(&v), text, html))
+            let files = catcher_files(&v, &id, &html);
+            Ok(Detail::new(catcher_mail(&v), text, html, files))
         }
         "smtp4dev" => {
-            let v = json(&get(net, &format!("api/messages/{id}"))?)?;
+            let v = one(net, &format!("api/messages/{id}"))?;
             let text = if v["hasPlainTextBody"] == false { String::new() } else { optional(net, &format!("api/messages/{id}/plaintext"))? };
             let html = if v["hasHtmlBody"] == false { String::new() } else { optional(net, &format!("api/messages/{id}/html"))? };
             let _ = net.call("POST", &format!("api/messages/{id}/markRead"), None);
-            Ok(Detail::new(dev_mail(&v), text, html))
+            let files = dev_files(&v["parts"], &id, &html);
+            Ok(Detail::new(dev_mail(&v), text, html, files))
         }
         "mailtrap" => {
-            let v = json(&get(net, &format!("messages/{id}"))?)?;
+            let v = one(net, &format!("messages/{id}"))?;
             let text = optional(net, &format!("messages/{id}/body.txt"))?;
             let html = optional(net, &format!("messages/{id}/body.html"))?;
+            let files = match optional(net, &format!("messages/{id}/attachments"))?.as_str() {
+                "" => Vec::new(),
+                list => trap_files(&json(list)?, &html)?,
+            };
             if v["is_read"] != true {
                 let _ = net.call("PATCH", &format!("messages/{id}"), Some(r#"{"message":{"is_read":true}}"#));
             }
-            Ok(Detail::new(trap_mail(&v), text, html))
+            Ok(Detail::new(trap_mail(&v), text, html, files))
         }
         _ => {
-            let v = json(&get(net, &format!("api/v1/message/{id}"))?)?;
-            Ok(Detail::new(pit_mail(&v), s(&v["Text"]), s(&v["HTML"])))
+            let v = one(net, &format!("api/v1/message/{id}"))?;
+            let html = s(&v["HTML"]);
+            let files = pit_files(&v, &id, &html);
+            Ok(Detail::new(pit_mail(&v), s(&v["Text"]), html, files))
         }
     }
+}
+
+pub fn save(kind: &str, net: &dyn Net, id: &str, wanted: &str, name: impl Fn(&Mail, usize, &str) -> String) -> Result<(Attachment, Saved), Fail> {
+    let mut d = open(kind, net, id)?;
+    let Some(at) = choose(&d.attachments, wanted) else { return Err(Fail::NoFile(d.attachments)) };
+    let file = d.attachments.swap_remove(at);
+    let name = name(&d.mail, at, &file.name);
+    let saved = match &file.source {
+        Source::Bytes(bytes) => net.write(&name, bytes)?,
+        Source::Path(path) if path.is_empty() => return Err(Fail::Format),
+        Source::Path(path) => match net.save(path, &name)? {
+            (200..300, saved) => saved,
+            (status, _) => {
+                let _ = net.write(&name, &[]);
+                return Err(Fail::Save(format!("HTTP {status}")));
+            }
+        },
+    };
+    Ok((file, saved))
 }
 
 pub fn clear(kind: &str, net: &dyn Net) -> Result<(), Fail> {
@@ -102,6 +149,13 @@ fn send(net: &dyn Net, method: &str, path: &str, data: Option<&str>) -> Result<S
 
 fn get(net: &dyn Net, path: &str) -> Result<String, Fail> {
     send(net, "GET", path, None)
+}
+
+fn one(net: &dyn Net, path: &str) -> Result<Value, Fail> {
+    match get(net, path) {
+        Err(Fail::Status(404)) => Err(Fail::Gone),
+        text => Some(json(&text?)?).filter(|v| !v.is_null()).ok_or(Fail::Gone),
+    }
 }
 
 fn optional(net: &dyn Net, path: &str) -> Result<String, Fail> {
@@ -175,6 +229,15 @@ fn narrowed(mut mails: Vec<Mail>, query: &str, all: u64, unread: Option<u64>) ->
     Listing { mails, total, all, unread }
 }
 
+fn cid(v: &str) -> &str {
+    v.trim().trim_start_matches('<').trim_end_matches('>')
+}
+
+// A picture the HTML shows is part of the mail's look, not a file to list.
+fn shown(kind: &str, html: &str, cids: &[&str]) -> bool {
+    kind.starts_with("image/") && cids.iter().map(|c| cid(c)).any(|c| !c.is_empty() && (html.contains(&format!("cid:{c}")) || html.contains(&format!("cid:{}", encode(c)))))
+}
+
 fn unread_in(mails: &[Mail]) -> u64 {
     mails.iter().filter(|m| !m.read).count() as u64
 }
@@ -189,7 +252,16 @@ fn pit_mail(v: &Value) -> Mail {
         created: [s(&v["Created"]), s(&v["Date"])].into_iter().find(|d| !d.is_empty()).unwrap_or_default(),
         snippet: s(&v["Snippet"]),
         read: v["Read"] == true,
+        attachments: v["Attachments"].as_u64().unwrap_or(0),
     }
+}
+
+fn pit_files(v: &Value, id: &str, html: &str) -> Vec<Attachment> {
+    let files = ["Attachments", "Inline"].into_iter().filter_map(|k| v[k].as_array()).flatten();
+    files
+        .filter(|a| !shown(&s(&a["ContentType"]), html, &[&s(&a["ContentID"])]))
+        .map(|a| Attachment::new(&s(&a["FileName"]), &s(&a["ContentType"]), a["Size"].as_u64().unwrap_or(0), Source::Path(format!("api/v1/message/{id}/part/{}", encode(&s(&a["PartID"]))))))
+        .collect()
 }
 
 fn pit_list(net: &dyn Net, query: &str) -> Result<Listing, Fail> {
@@ -226,6 +298,7 @@ fn hog_mail(v: &Value) -> (Mail, String, String) {
         mail.to = p.to().map(addresses).unwrap_or_default();
         text = part(p, &p.text_body, false);
         html = part(p, &p.html_body, true);
+        mail.attachments = p.attachments().filter(|a| !hog_shown(a, &html)).count() as u64;
     }
     if mail.from.is_empty() {
         mail.from = mailbox(&v["From"]);
@@ -236,6 +309,37 @@ fn hog_mail(v: &Value) -> (Mail, String, String) {
     let summary = if text.trim().is_empty() { plain(&html) } else { text.split_whitespace().collect::<Vec<_>>().join(" ") };
     mail.snippet = summary.chars().take(140).collect();
     (mail, text, html)
+}
+
+fn hog_kind(a: &MessagePart) -> String {
+    a.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or_default())).unwrap_or_else(|| "text/plain".into())
+}
+
+fn hog_shown(a: &MessagePart, html: &str) -> bool {
+    shown(&hog_kind(a), html, &[a.content_id().unwrap_or_default()])
+}
+
+// mail-parser turns text parts into UTF-8: decode the raw part again to keep the file's own bytes.
+fn hog_bytes(a: &MessagePart, raw: &[u8]) -> Vec<u8> {
+    let body = raw.get(a.raw_body_offset() as usize..a.raw_end_offset() as usize).unwrap_or_default();
+    let exact = match a.encoding {
+        Encoding::Base64 => base64_decode(body),
+        Encoding::QuotedPrintable => quoted_printable_decode(body),
+        Encoding::None => Some(body.to_vec()),
+    };
+    exact.unwrap_or_else(|| a.contents().to_vec())
+}
+
+fn hog_files(v: &Value, html: &str) -> Vec<Attachment> {
+    let raw = v["Raw"]["Data"].as_str().unwrap_or_default().as_bytes();
+    let Some(p) = MessageParser::default().parse(raw) else { return Vec::new() };
+    p.attachments()
+        .filter(|a| !hog_shown(a, html))
+        .map(|a| {
+            let bytes = hog_bytes(a, raw);
+            Attachment::new(a.attachment_name().unwrap_or_default(), &hog_kind(a), bytes.len() as u64, Source::Bytes(bytes))
+        })
+        .collect()
 }
 
 fn hog_list(net: &dyn Net, query: &str) -> Result<Listing, Fail> {
@@ -269,7 +373,17 @@ fn catcher_mail(v: &Value) -> Mail {
         created: utc(&s(&v["created_at"])),
         snippet: String::new(),
         read: true,
+        attachments: 0,
     }
+}
+
+// MailCatcher writes the pictures of the HTML as {id}/parts/{cid}.
+fn catcher_files(v: &Value, id: &str, html: &str) -> Vec<Attachment> {
+    let files = v["attachments"].as_array().into_iter().flatten();
+    files
+        .filter(|a| !(s(&a["type"]).starts_with("image/") && html.contains(&format!("{id}/parts/{}", s(&a["cid"])))))
+        .map(|a| Attachment::new(&s(&a["filename"]), &s(&a["type"]), a["size"].as_u64().unwrap_or(0), Source::Path(format!("messages/{id}/parts/{}", encode(&s(&a["cid"]))))))
+        .collect()
 }
 
 fn catcher_list(net: &dyn Net, query: &str) -> Result<Listing, Fail> {
@@ -295,7 +409,41 @@ fn dev_mail(v: &Value) -> Mail {
         created: s(&v["receivedDate"]),
         snippet: String::new(),
         read: v["isUnread"] != true,
+        attachments: v["attachmentCount"].as_u64().unwrap_or(0),
     }
+}
+
+// smtp4dev gives the length of the part's source: its headers, then its body, encoded.
+fn dev_size(part: &Value, headers: &[(String, String)]) -> u64 {
+    let head: usize = headers.iter().map(|(k, v)| k.len() + v.len() + 3).sum::<usize>() + 1;
+    let body = part["size"].as_u64().unwrap_or(0).saturating_sub(head as u64);
+    let base64 = headers.iter().any(|(k, v)| k == "content-transfer-encoding" && v.trim().eq_ignore_ascii_case("base64"));
+    if base64 { body * 76 / 77 * 3 / 4 } else { body }
+}
+
+// smtp4dev rewrites the pictures of the HTML as api/Messages/{id}/part/{part}/content.
+fn dev_files(parts: &Value, id: &str, html: &str) -> Vec<Attachment> {
+    let mut out = Vec::new();
+    for part in parts.as_array().into_iter().flatten() {
+        let headers: Vec<(String, String)> = part["headers"].as_array().into_iter().flatten().map(|h| (s(&h["name"]).to_lowercase(), s(&h["value"]))).collect();
+        let header = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.to_lowercase()).unwrap_or_default();
+        let (kind, place) = (header("content-type"), header("content-disposition"));
+        let named = place.contains("filename") || kind.contains("name=") || kind.contains("name*");
+        if !(part["isAttachment"] == true || place.trim_start().starts_with("attachment") || named) {
+            out.extend(dev_files(&part["childParts"], id, html));
+            continue;
+        }
+        let at = s(&part["id"]);
+        if kind.starts_with("image/") && (html.contains(&format!("part/{at}/content")) || shown(&kind, html, &[&s(&part["contentId"])])) {
+            continue;
+        }
+        let label = s(&part["name"]);
+        let name = label.rsplit_once(" - ").map(|(n, _)| n).filter(|_| named).unwrap_or_default();
+        let mut file = Attachment::new(name, &kind, dev_size(part, &headers), Source::Path(format!("api/messages/{id}/part/{}/content", encode(&at))));
+        file.about = true;
+        out.push(file);
+    }
+    out
 }
 
 fn dev_page(net: &dyn Net, search: &str, size: usize) -> Result<(Vec<Mail>, u64), Fail> {
@@ -330,7 +478,13 @@ fn trap_mail(v: &Value) -> Mail {
         created: [s(&v["sent_at"]), s(&v["created_at"])].into_iter().find(|d| !d.is_empty()).unwrap_or_default(),
         snippet: String::new(),
         read: v["is_read"] == true,
+        attachments: 0,
     }
+}
+
+fn trap_files(v: &Value, html: &str) -> Result<Vec<Attachment>, Fail> {
+    let files = array(v)?.iter().filter(|a| !shown(&s(&a["content_type"]), html, &[&s(&a["content_id"])]));
+    Ok(files.map(|a| Attachment::new(&s(&a["filename"]), &s(&a["content_type"]), a["attachment_size"].as_u64().unwrap_or(0), Source::Path(s(&a["download_path"])))).collect())
 }
 
 fn trap_list(net: &dyn Net, query: &str) -> Result<Listing, Fail> {
@@ -353,11 +507,12 @@ mod tests {
     struct Fake {
         answers: Vec<(&'static str, String, u16, String)>,
         calls: RefCell<Vec<String>>,
+        files: RefCell<Vec<(String, Vec<u8>)>>,
     }
 
     impl Fake {
         fn new(answers: &[(&'static str, &str, u16, &str)]) -> Self {
-            Fake { answers: answers.iter().map(|(m, p, st, b)| (*m, p.to_string(), *st, b.to_string())).collect(), calls: RefCell::new(Vec::new()) }
+            Fake { answers: answers.iter().map(|(m, p, st, b)| (*m, p.to_string(), *st, b.to_string())).collect(), calls: RefCell::default(), files: RefCell::default() }
         }
         fn called(&self, call: &str) -> bool {
             self.calls.borrow().iter().any(|c| c == call)
@@ -369,6 +524,26 @@ mod tests {
             self.calls.borrow_mut().push(format!("{method} {path}"));
             Ok(self.answers.iter().find(|(m, p, ..)| *m == method && p == path).map(|(_, _, st, b)| (*st, b.clone())).unwrap_or((404, "404 page not found".into())))
         }
+
+        fn save(&self, path: &str, name: &str) -> Result<(u16, Saved), Fail> {
+            let (status, body) = self.call("GET", path, None)?;
+            Ok((status, self.write(name, body.as_bytes())?))
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) -> Result<Saved, Fail> {
+            let mut files = self.files.borrow_mut();
+            files.retain(|(n, _)| n != name);
+            files.push((name.into(), bytes.to_vec()));
+            Ok(Saved { name: name.into(), path: format!("/data/{name}"), size: bytes.len() as u64 })
+        }
+    }
+
+    fn rows(d: &Detail) -> Vec<(&str, &str, u64)> {
+        d.attachments.iter().map(|a| (a.name.as_str(), a.kind.as_str(), a.size)).collect()
+    }
+
+    fn take(kind: &str, net: &Fake, id: &str, wanted: &str) -> Result<(Attachment, Saved), Fail> {
+        save(kind, net, id, wanted, |mail, at, name| format!("{}-{at}/{name}", mail.id))
     }
 
     const PIT_LIST: &str = r#"{"total":3,"unread":2,"count":1,"messages_count":1,"messages_unread":1,"start":0,"tags":[],"messages":[{"ID":"5VfVrIRATbD66Xw3rlTUq1","Read":false,"From":{"Name":"Maison Bléo","Address":"no-reply@maison-bleo.test"},"To":[{"Name":"Claire Morel","Address":"claire.morel@example.test"}],"Subject":"Réinitialisation de votre mot de passe","Created":"2026-12-09T15:30:15.16Z","Snippet":"Bonjour Claire, Choisir"}]}"#;
@@ -471,6 +646,97 @@ mod tests {
         assert!(net.called("PATCH messages/41"));
         clear("mailtrap", &net).unwrap();
         assert!(net.called("PATCH clean"));
+    }
+
+    const PIT_FILES: &str = r#"{"ID":"8Xu2","From":{"Name":"","Address":"export@maison-bleo.test"},"To":[],"Subject":"Export","Date":"2026-12-09T15:30:15Z","Text":"","HTML":"<img src=\"cid:logo@bleo\">","Attachments":[{"PartID":"2","FileName":"Export commandes été.zip","ContentType":"application/zip","ContentID":"","Size":19391},{"PartID":"3","FileName":"../../.ssh/authorized_keys","ContentType":"text/plain","ContentID":"","Size":3}],"Inline":[{"PartID":"1.2.2","FileName":"logo.png","ContentType":"image/png","ContentID":"logo@bleo","Size":70},{"PartID":"1.2.3","FileName":"plan.png","ContentType":"image/png","ContentID":"plan@bleo","Size":80}]}"#;
+
+    #[test]
+    fn mailpit_attachments() {
+        let list_body = PIT_LIST.replace(r#""Snippet""#, r#""Attachments":3,"Snippet""#);
+        let net = Fake::new(&[
+            ("GET", "api/v1/messages?limit=50", 200, &list_body),
+            ("GET", "api/v1/message/8Xu2", 200, PIT_FILES),
+            ("GET", "api/v1/message/8Xu2/part/2", 200, "PK zip"),
+            ("GET", "api/v1/message/8Xu2/part/3", 200, "key"),
+        ]);
+        assert_eq!(list("mailpit", &net, "").unwrap().mails[0].attachments, 3);
+        let d = open("mailpit", &net, "8Xu2").unwrap();
+        assert_eq!(rows(&d), [("Export commandes été.zip", "application/zip", 19391), ("_._.ssh_authorized_keys", "text/plain", 3), ("plan.png", "image/png", 80)]);
+        let (file, saved) = take("mailpit", &net, "8Xu2", "1").unwrap();
+        assert_eq!((file.name.as_str(), saved.path.as_str(), saved.size), ("Export commandes été.zip", "/data/8Xu2-0/Export commandes été.zip", 6));
+        assert_eq!(take("mailpit", &net, "8Xu2", "2").unwrap().1.name, "8Xu2-1/_._.ssh_authorized_keys");
+        assert_eq!(net.files.borrow()[0].1, b"PK zip");
+    }
+
+    #[test]
+    fn saves_nothing_when_an_attachment_is_not_there() {
+        let net = Fake::new(&[
+            ("GET", "api/v1/message/8Xu2", 200, PIT_FILES),
+            ("GET", "api/v1/message/8Xu2/part/2", 302, "<html>login</html>"),
+            ("GET", "api/v1/message/none", 200, r#"{"ID":"none","Attachments":[],"Inline":[]}"#),
+        ]);
+        for wanted in ["", "9", "logo.png"] {
+            assert!(matches!(take("mailpit", &net, "8Xu2", wanted), Err(Fail::NoFile(l)) if l.len() == 3), "{wanted}");
+        }
+        assert_eq!(take("mailpit", &net, "none", "").unwrap_err(), Fail::NoFile(Vec::new()));
+        assert_eq!(take("mailpit", &net, "gone", "1").unwrap_err(), Fail::Gone);
+        assert_eq!(take("mailhog", &Fake::new(&[("GET", "api/v1/messages/gone", 200, "null")]), "gone", "1").unwrap_err(), Fail::Gone);
+        assert!(net.files.borrow().is_empty());
+        assert_eq!(take("mailpit", &net, "8Xu2", "1").unwrap_err(), Fail::Save("HTTP 302".into()));
+        assert_eq!(net.files.borrow()[..], [("8Xu2-0/Export commandes été.zip".to_string(), Vec::new())]);
+    }
+
+    #[test]
+    fn mailhog_attachments() {
+        let raw = "From: export@maison-bleo.test\r\nSubject: Export\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: multipart/related; boundary=\"b2\"\r\n\r\n--b2\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<img src=\"cid:logo@bleo\">\r\n--b2\r\nContent-Type: image/png; name=\"logo.png\"\r\nContent-ID: <logo@bleo>\r\nContent-Disposition: inline; filename=\"logo.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0=\r\n--b2--\r\n--b1\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename*=utf-8''Export%20%C3%A9t%C3%A9.zip\r\nContent-Transfer-Encoding: base64\r\n\r\nUEsDBAD/\r\n/oA=\r\n--b1\r\nContent-Type: text/csv; charset=iso-8859-1\r\nContent-Disposition: attachment; filename=\"clients.csv\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nnom;Bl=E9o\r\n--b1--\r\n";
+        let item = serde_json::json!({ "ID": "K1", "Created": "2026-12-09T15:30:30Z", "Raw": { "Data": raw } }).to_string();
+        let net = Fake::new(&[("GET", "api/v2/messages?limit=50", 200, &format!(r#"{{"total":1,"items":[{item}]}}"#)), ("GET", "api/v1/messages/K1", 200, &item)]);
+        assert_eq!(list("mailhog", &net, "").unwrap().mails[0].attachments, 2);
+        assert_eq!(rows(&open("mailhog", &net, "K1").unwrap()), [("Export été.zip", "application/zip", 8), ("clients.csv", "text/csv", 8)]);
+        take("mailhog", &net, "K1", "1").unwrap();
+        take("mailhog", &net, "K1", "clients.csv").unwrap();
+        assert_eq!(net.files.borrow()[..], [("K1-0/Export été.zip".to_string(), b"PK\x03\x04\x00\xff\xfe\x80".to_vec()), ("K1-1/clients.csv".to_string(), b"nom;Bl\xe9o".to_vec())]);
+    }
+
+    #[test]
+    fn mailcatcher_attachments() {
+        let net = Fake::new(&[
+            ("GET", "messages/1.json", 200, r#"{"id":1,"subject":"Export","created_at":"2026-12-09 15:30:30","formats":["source","html"],"attachments":[{"cid":"6b32@735.mail","type":"application/zip","filename":"Export été.zip","size":19391},{"cid":"logo@bleo","type":"image/png","filename":"logo.png","size":70}]}"#),
+            ("GET", "messages/1.html", 200, r#"<img src="1/parts/logo@bleo">"#),
+            ("GET", "messages/1/parts/6b32%40735.mail", 200, "PK zip"),
+        ]);
+        assert!(!counts_files("mailcatcher"));
+        assert_eq!(rows(&open("mailcatcher", &net, "1").unwrap()), [("Export été.zip", "application/zip", 19391)]);
+        assert_eq!(take("mailcatcher", &net, "1", "").unwrap().1.path, "/data/1-0/Export été.zip");
+    }
+
+    #[test]
+    fn smtp4dev_attachments() {
+        let net = Fake::new(&[
+            ("GET", "api/messages?pageSize=50", 200, r#"{"results":[{"id":"f2fc","to":[],"attachmentCount":2}],"rowCount":1}"#),
+            ("GET", "api/messages/f2fc", 200, r#"{"id":"f2fc","hasPlainTextBody":false,"parts":[{"id":"0","name":"0 - multipart/mixed","isAttachment":false,"headers":[{"name":"Content-Type","value":"multipart/mixed; boundary=b1"}],"childParts":[{"id":"1","name":"1 - text/html","isAttachment":false,"headers":[{"name":"Content-Type","value":"text/html"}],"childParts":[]},{"id":"5","name":"logo.png - image/png","contentId":"logo@bleo","isAttachment":false,"headers":[{"name":"Content-Type","value":"image/png; name=logo.png"}],"childParts":[]},{"id":"6","name":"Export - été.zip - application/zip","isAttachment":true,"size":26370,"headers":[{"name":"Content-Type","value":"application/zip"},{"name":"Content-Disposition","value":"attachment; filename*=utf-8''Export"},{"name":"Content-Transfer-Encoding","value":"base64"}],"childParts":[]},{"id":"10","name":"10 - message/rfc822","isAttachment":true,"size":300,"headers":[{"name":"Content-Type","value":"message/rfc822"}],"childParts":[{"id":"11","name":"inner.csv - text/csv","isAttachment":true,"headers":[],"childParts":[]}]}]}]}"#),
+            ("GET", "api/messages/f2fc/html", 200, r#"<img src="api/Messages/f2fc/part/5/content">"#),
+            ("GET", "api/messages/f2fc/part/6/content", 200, "PK zip"),
+        ]);
+        assert_eq!(list("smtp4dev", &net, "").unwrap().mails[0].attachments, 2);
+        let d = open("smtp4dev", &net, "f2fc").unwrap();
+        assert_eq!(d.attachments.iter().map(|a| (a.name.as_str(), a.kind.as_str(), a.about)).collect::<Vec<_>>(), [("Export - été.zip", "application/zip", true), ("attachment.eml", "message/rfc822", true)]);
+        assert!((19_300..19_600).contains(&d.attachments[0].size), "{}", d.attachments[0].size);
+        assert_eq!(take("smtp4dev", &net, "f2fc", "1").unwrap().1.size, 6);
+    }
+
+    #[test]
+    fn mailtrap_attachments() {
+        let net = Fake::new(&[
+            ("GET", "messages/41", 200, r#"{"id":41,"is_read":true}"#),
+            ("GET", "messages/41/body.html", 200, r#"<img src="cid:logo@bleo">"#),
+            ("GET", "messages/41/attachments", 200, r#"[{"id":70,"filename":"export.zip","attachment_type":"attachment","content_type":"application/zip","content_id":null,"attachment_size":19391,"download_path":"/api/accounts/3838/sandboxes/4401/messages/41/attachments/70/download"},{"id":71,"filename":"logo.png","attachment_type":"inline","content_type":"image/png","content_id":"<logo@bleo>","attachment_size":70,"download_path":"/x"},{"id":72,"filename":"lost.csv","content_type":"text/csv","attachment_size":1}]"#),
+            ("GET", "/api/accounts/3838/sandboxes/4401/messages/41/attachments/70/download", 200, "PK zip"),
+        ]);
+        assert!(!counts_files("mailtrap"));
+        assert_eq!(rows(&open("mailtrap", &net, "41").unwrap()), [("export.zip", "application/zip", 19391), ("lost.csv", "text/csv", 1)]);
+        assert_eq!(take("mailtrap", &net, "41", "export.zip").unwrap().1.path, "/data/41-0/export.zip");
+        assert_eq!(take("mailtrap", &net, "41", "2").unwrap_err(), Fail::Format);
     }
 
     #[test]

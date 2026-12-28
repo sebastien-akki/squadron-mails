@@ -1,6 +1,6 @@
 {
   "id": "mails",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "api": 1,
   "squadron": ">=0.86.0",
   "name": {
@@ -88,7 +88,7 @@
     "tools": [
       {
         "name": "list",
-        "description": "Lists the newest mails caught by one of this project's mailers (Mailpit, MailHog, MailCatcher, smtp4dev or Mailtrap; the project's Lando one first): id, date, from, to, subject. Filter with a search such as `to:client@example.test subject:order is:unread`. The answer names the project's other mailers that agents may read.",
+        "description": "Lists the newest mails caught by one of this project's mailers (Mailpit, MailHog, MailCatcher, smtp4dev or Mailtrap; the project's Lando one first): id, date, from, to, subject, and whether it has attachments when the reader tells. Filter with a search such as `to:client@example.test subject:order is:unread`. The answer names the project's other mailers that agents may read.",
         "input": {
           "type": "object",
           "properties": {
@@ -105,13 +105,37 @@
       },
       {
         "name": "read",
-        "description": "Reads one mail caught by one of this project's mailers: headers, text body and the links it holds, to follow a confirmation or reset link while testing.",
+        "description": "Reads one mail caught by one of this project's mailers: headers, text body, the links it holds, to follow a confirmation or reset link while testing, and its attachments: number, name, type and size.",
         "input": {
           "type": "object",
           "properties": {
             "id": {
               "type": "string",
               "description": "The mail's id, as mails_list gives it."
+            },
+            "mailer": {
+              "type": "string",
+              "description": "The mailer the mail comes from, as given to mails_list. Leave it out for the first one."
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      {
+        "name": "attachment",
+        "description": "Saves one attachment of a mail caught by one of this project's mailers and gives the absolute path of the file, to check what the site sent. The file is saved as it came: an archive is not extracted, nothing is run. The copy is emptied after 7 days, sooner when newer ones need the room.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "The mail's id, as mails_list gives it."
+            },
+            "attachment": {
+              "type": "string",
+              "description": "The attachment's number, such as `1`, or its exact name, as mails_read gives them. Leave it out when the mail has only one."
             },
             "mailer": {
               "type": "string",

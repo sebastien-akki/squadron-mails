@@ -1,3 +1,4 @@
+use crate::files::Attachment;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -10,20 +11,22 @@ pub struct Mail {
     pub created: String,
     pub snippet: String,
     pub read: bool,
+    pub attachments: u64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Detail {
     pub mail: Mail,
     pub text: String,
     pub html: String,
     pub links: Vec<String>,
+    pub attachments: Vec<Attachment>,
 }
 
 impl Detail {
-    pub fn new(mail: Mail, text: String, html: String) -> Self {
+    pub fn new(mail: Mail, text: String, html: String, attachments: Vec<Attachment>) -> Self {
         let links = if html.is_empty() { text_links(&text) } else { links(&html) };
-        Detail { mail, text, html, links }
+        Detail { mail, text, html, links, attachments }
     }
 }
 
@@ -103,6 +106,16 @@ pub fn host_of(url: &str) -> String {
     rest.split(['/', ':', '?', '#']).next().unwrap_or_default().to_lowercase()
 }
 
+pub fn address(base: &str, path: &str) -> String {
+    let start = base.find("://").map_or(0, |i| i + 3);
+    let root = &base[..base[start..].find('/').map_or(base.len(), |i| start + i)];
+    match path {
+        "" => base.to_string(),
+        _ if path.starts_with('/') => format!("{root}{path}"),
+        _ => format!("{base}/{path}"),
+    }
+}
+
 pub fn encode(text: &str) -> String {
     text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
@@ -131,6 +144,7 @@ mod tests {
         assert_eq!(sandbox_id("https://mailtrap.io/inboxes/42/messages").as_deref(), Some("42"));
         assert_eq!(sandbox_id("https://mailtrap.io/"), None);
         assert_eq!(host_of("https://Mails.Staging.test:8443/x"), "mails.staging.test");
+        assert_eq!([address("https://m.test/pit", "api/v1/messages"), address("https://m.test/pit", ""), address("https://m.test/pit", "/files/1"), address("http://m.test:8025", "/files/1")], ["https://m.test/pit/api/v1/messages", "https://m.test/pit", "https://m.test/files/1", "http://m.test:8025/files/1"]);
         assert_eq!(plain("<p>Bonjour&nbsp;<b>Claire</b></p>"), "Bonjour Claire");
         assert_eq!(encode("subject:commande #1"), "subject%3Acommande%20%231");
     }
